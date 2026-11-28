@@ -1,0 +1,33 @@
+[package]
+name = "blade-ctl"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/ov-ctrl/blade-ctl"
+description = "Lightweight, zero-telemetry native Rust replacement for Razer Synapse 4 on Razer Blade 15 (2023, RZ09-0485)"
+keywords = ["razer", "blade-15", "synapse", "chroma", "fan-control"]
+categories = ["gui", "hardware-support", "os::windows-apis"]
+default-run = "blade-ctl"
+
+[dependencies]
+hidapi = "2.6"
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui = "0.29"
+tray-icon = "0.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "5"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Power",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
