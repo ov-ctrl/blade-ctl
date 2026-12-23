@@ -28,8 +28,8 @@ fn main() {
 1 ICON "{ico_escaped}"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -42,12 +42,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Blade Control Open Source"
             VALUE "FileDescription", "Blade Control — Razer Blade 15 (RZ09-0485)"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", "1.1.0.0"
             VALUE "InternalName", "blade-ctl"
-            VALUE "LegalCopyright", "MIT License"
+            VALUE "LegalCopyright", "GNU GPL v3.0"
             VALUE "OriginalFilename", "blade-ctl.exe"
             VALUE "ProductName", "Blade Control"
-            VALUE "ProductVersion", "1.0.0"
+            VALUE "ProductVersion", "1.1.0"
         END
     END
     BLOCK "VarFileInfo"

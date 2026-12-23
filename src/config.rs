@@ -15,14 +15,14 @@ pub struct AppConfig {
     pub fan_rpm: u16,
     pub max_fan_speed_mode: bool,
     pub brightness: u8,
-    pub brightness_battery: u8,
-    pub two_mode_brightness: bool,
     pub lighting_effect: LightingEffect,
     pub rgb_color1: [u8; 3],
     pub rgb_color2: [u8; 3],
     pub effect_speed: u8,
     pub logo_mode: LogoMode,
     pub logo_mode_battery: LogoMode,
+    #[serde(alias = "two_mode_brightness")]
+    pub two_mode_logo: bool,
     pub off_on_display_off: bool,
     pub fn_multimedia_primary: bool,
     pub chroma_profiles: Vec<ChromaProfile>,
@@ -41,14 +41,13 @@ impl Default for AppConfig {
             fan_rpm: 4100,
             max_fan_speed_mode: false,
             brightness: 180,
-            brightness_battery: 128,
-            two_mode_brightness: true,
-            lighting_effect: LightingEffect::ChromaStudio,
+            lighting_effect: LightingEffect::Static,
             rgb_color1: [68, 214, 44],
             rgb_color2: [0, 195, 255],
             effect_speed: 2,
             logo_mode: LogoMode::Static,
             logo_mode_battery: LogoMode::Off,
+            two_mode_logo: true,
             off_on_display_off: true,
             fn_multimedia_primary: false,
             chroma_profiles: vec![
@@ -66,6 +65,14 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn logo_for_power(&self, on_battery: bool) -> LogoMode {
+        if self.two_mode_logo && on_battery {
+            self.logo_mode_battery
+        } else {
+            self.logo_mode
+        }
+    }
+
     pub fn config_path() -> Option<PathBuf> {
         ProjectDirs::from("io", "blade-ctl", "blade-ctl")
             .map(|d| d.config_dir().join("config.json"))
@@ -122,7 +129,9 @@ mod tests {
         cfg.gpu_boost = BoostLevel::High;
         cfg.max_fan_speed_mode = true;
         cfg.fan_rpm = 5100;
-        cfg.logo_mode = LogoMode::Off;
+        cfg.brightness = 0;
+        cfg.logo_mode = LogoMode::Static;
+        cfg.logo_mode_battery = LogoMode::Off;
         cfg.refresh_rate_hz = Some(240);
 
         let json = serde_json::to_string_pretty(&cfg).expect("serialize");
@@ -132,13 +141,20 @@ mod tests {
         assert_eq!(loaded.gpu_boost, BoostLevel::High);
         assert!(loaded.max_fan_speed_mode);
         assert_eq!(loaded.fan_rpm, 5100);
-        assert_eq!(loaded.logo_mode, LogoMode::Off);
+        assert_eq!(loaded.brightness, 0);
+        assert_eq!(loaded.logo_for_power(false), LogoMode::Static);
+        assert_eq!(loaded.logo_for_power(true), LogoMode::Off);
         assert_eq!(loaded.refresh_rate_hz, Some(240));
 
-        // Partial JSON from older versions should cleanly fill missing fields via Default
-        let partial: AppConfig = serde_json::from_str(r#"{"performance_mode":"Silent"}"#).unwrap();
-        assert_eq!(partial.performance_mode, PerformanceMode::Silent);
-        assert_eq!(partial.refresh_rate_hz, None);
-        assert!(!partial.chroma_profiles.is_empty());
+        // Legacy JSON with `brightness_battery` and `two_mode_brightness` migrates cleanly
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"performance_mode":"Silent","brightness":170,"brightness_battery":0,"two_mode_brightness":true,"logo_mode":"Static","logo_mode_battery":"Off"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.performance_mode, PerformanceMode::Silent);
+        assert_eq!(legacy.brightness, 170);
+        assert!(legacy.two_mode_logo);
+        assert_eq!(legacy.logo_for_power(false), LogoMode::Static);
+        assert_eq!(legacy.logo_for_power(true), LogoMode::Off);
     }
 }

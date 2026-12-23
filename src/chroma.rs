@@ -394,6 +394,27 @@ impl ChromaProfile {
             .any(|l| l.enabled && l.effect.is_animated())
     }
 
+    pub fn uses_key_reactive_or_ripple(&self) -> bool {
+        self.layers.iter().any(|l| {
+            l.enabled
+                && matches!(
+                    l.effect,
+                    LayerEffectType::AnimatedReactive | LayerEffectType::AnimatedRipple
+                )
+        })
+    }
+
+    pub fn has_continuous_animation(&self) -> bool {
+        self.layers.iter().any(|l| {
+            l.enabled
+                && l.effect.is_animated()
+                && !matches!(
+                    l.effect,
+                    LayerEffectType::AnimatedReactive | LayerEffectType::AnimatedRipple
+                )
+        })
+    }
+
     /// Evaluates all enabled layers bottom-to-top + custom painted keys into a 6x16 RGB matrix.
     pub fn render_matrix(&self, time_secs: f32) -> [[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS] {
         let mut out = [[[0u8; 3]; MATRIX_COLS]; MATRIX_ROWS];

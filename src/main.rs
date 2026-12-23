@@ -27,20 +27,42 @@ use protocol::{
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tray::{AppTray, TrayAction};
+use tray::TrayAction;
 
 const WINDOW_TITLE: &str = "Blade Control — Razer Blade 15";
 
 #[derive(Clone)]
 struct LightingSnapshot {
+    version: u64,
     effect: LightingEffect,
     profile: ChromaProfile,
     rgb_color1: [u8; 3],
     rgb_color2: [u8; 3],
     effect_speed: u8,
     brightness: u8,
-    logo_mode: LogoMode,
+    logo_mode_ac: LogoMode,
+    logo_mode_dc: LogoMode,
+    two_mode_logo: bool,
     off_on_display_off: bool,
+}
+
+impl LightingSnapshot {
+    fn active_logo(&self, on_battery: bool) -> LogoMode {
+        if self.two_mode_logo && on_battery {
+            self.logo_mode_dc
+        } else {
+            self.logo_mode_ac
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SharedCore {
+    device: Arc<Mutex<Option<BladeDevice>>>,
+    lighting_snapshot: Arc<Mutex<LightingSnapshot>>,
+    shared_config: Arc<Mutex<(AppConfig, bool)>>,
+    live_rpms: Arc<Mutex<(Option<u16>, Option<u16>)>>,
+    init_status: Arc<Mutex<(Option<(u8, u8)>, Option<u8>, String, bool)>>,
 }
 
 struct BladeApp {
@@ -67,165 +89,174 @@ struct BladeApp {
     // App state
     status_msg: String,
     status_is_err: bool,
-    tray: Option<AppTray>,
-    quitting: bool,
     last_telemetry_poll: Instant,
     razer_conflict_detected: bool,
     needs_bottom_right_snap: bool,
-    hide_on_first_frame: bool,
+    focus_on_first_frame: bool,
     osd_ready: bool,
 }
 
-impl BladeApp {
-    fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
-        apply_ghelper_theme(&cc.egui_ctx);
+fn init_core_engine() -> SharedCore {
+    let first_run_ever = !AppConfig::exists_on_disk();
+    let config = AppConfig::load();
+    let display_info = display::get_display_info().ok();
+    power_monitor::start_display_power_monitor();
+    let tray_bg_modes = tray::spawn_tray_thread(WINDOW_TITLE);
+    let fn_listener = FnEventListener::new(config.fn_multimedia_primary);
+    let now = Instant::now();
+    let on_battery = is_on_battery_power();
 
-        let first_run_ever = !AppConfig::exists_on_disk();
-        let config = AppConfig::load();
-        let display_info = display::get_display_info().ok();
-        let tray = AppTray::new(cc.egui_ctx.clone(), WINDOW_TITLE).ok();
-        let fn_listener = FnEventListener::new(config.fn_multimedia_primary);
-        let now = Instant::now();
-        let on_battery = is_on_battery_power();
+    let mut key_selection = [[false; MATRIX_COLS]; MATRIX_ROWS];
+    for k in BLADE_15_KEYS {
+        key_selection[k.dev_row][k.dev_col] = true;
+    }
 
-        let mut key_selection = [[false; MATRIX_COLS]; MATRIX_ROWS];
-        for k in BLADE_15_KEYS {
-            key_selection[k.dev_row][k.dev_col] = true;
+    let p_idx = config
+        .active_chroma_profile
+        .min(config.chroma_profiles.len().saturating_sub(1));
+    let initial_snapshot = LightingSnapshot {
+        version: 1,
+        effect: config.lighting_effect,
+        profile: config.chroma_profiles[p_idx].clone(),
+        rgb_color1: config.rgb_color1,
+        rgb_color2: config.rgb_color2,
+        effect_speed: config.effect_speed,
+        brightness: config.brightness,
+        logo_mode_ac: config.logo_mode,
+        logo_mode_dc: config.logo_mode_battery,
+        two_mode_logo: config.two_mode_logo,
+        off_on_display_off: config.off_on_display_off,
+    };
+
+    let device = Arc::new(Mutex::new(None));
+    let lighting_snapshot = Arc::new(Mutex::new(initial_snapshot));
+    let shared_config = Arc::new(Mutex::new((config.clone(), false)));
+    let live_rpms = Arc::new(Mutex::new((None, None)));
+
+    let mut boot_app = BladeApp {
+        device: Arc::clone(&device),
+        lighting_snapshot: Arc::clone(&lighting_snapshot),
+        shared_config: Arc::clone(&shared_config),
+        live_rpms: Arc::clone(&live_rpms),
+        firmware: None,
+        device_mode: None,
+        on_battery,
+        config: config.clone(),
+        display_info,
+        fan1_live_rpm: None,
+        fan2_live_rpm: None,
+        show_fans_power_drawer: false,
+        show_chroma_studio_drawer: false,
+        show_fn_hotkeys_drawer: false,
+        studio_tool: StudioTool::Select,
+        brush_color: [68, 214, 44],
+        key_selection,
+        selected_layer_idx: 0,
+        status_msg: "Ready".to_string(),
+        status_is_err: false,
+        last_telemetry_poll: now,
+        razer_conflict_detected: check_razer_processes_running(),
+        needs_bottom_right_snap: false,
+        focus_on_first_frame: false,
+        osd_ready: false,
+    };
+
+    boot_app.connect_device(first_run_ever);
+
+    if let Some(saved_hz) = boot_app.config.refresh_rate_hz {
+        let needs_hz_apply = boot_app
+            .display_info
+            .as_ref()
+            .map(|info| info.current_hz != saved_hz && info.available_hz.contains(&saved_hz))
+            .unwrap_or(false);
+        if needs_hz_apply {
+            let _ = display::set_refresh_rate(saved_hz);
         }
+    }
 
-        let p_idx = config
-            .active_chroma_profile
-            .min(config.chroma_profiles.len().saturating_sub(1));
-        let init_brightness = if config.two_mode_brightness && on_battery {
-            config.brightness_battery
-        } else {
-            config.brightness
-        };
-        let init_logo = if config.two_mode_brightness && on_battery {
-            config.logo_mode_battery
-        } else {
-            config.logo_mode
-        };
-        let initial_snapshot = LightingSnapshot {
-            effect: config.lighting_effect,
-            profile: config.chroma_profiles[p_idx].clone(),
-            rgb_color1: config.rgb_color1,
-            rgb_color2: config.rgb_color2,
-            effect_speed: config.effect_speed,
-            brightness: init_brightness,
-            logo_mode: init_logo,
-            off_on_display_off: config.off_on_display_off,
-        };
+    boot_app.apply_power_and_fans();
+    boot_app.apply_lighting();
+    boot_app.apply_fn_primary_mode();
+    boot_app.save_config();
 
-        power_monitor::start_display_power_monitor();
+    let _ = set_windows_startup(boot_app.config.apply_on_startup);
+    if let Ok(mut sc) = shared_config.lock() {
+        sc.0 = boot_app.config.clone();
+        sc.1 = false;
+    }
+    if let Ok(mut rpms) = live_rpms.lock() {
+        *rpms = (boot_app.fan1_live_rpm, boot_app.fan2_live_rpm);
+    }
+    let init_status = Arc::new(Mutex::new((
+        boot_app.firmware,
+        boot_app.device_mode,
+        boot_app.status_msg.clone(),
+        boot_app.status_is_err,
+    )));
 
-        let device = Arc::new(Mutex::new(None));
-        let lighting_snapshot = Arc::new(Mutex::new(initial_snapshot));
-        let shared_config = Arc::new(Mutex::new((config.clone(), false)));
-        let live_rpms = Arc::new(Mutex::new((None, None)));
-        let tray_bg_modes = tray.as_ref().map(|t| t.clone_bg_mode_queue());
+    osd::start();
 
-        let mut app = Self {
-            device: Arc::clone(&device),
-            lighting_snapshot: Arc::clone(&lighting_snapshot),
-            shared_config: Arc::clone(&shared_config),
-            live_rpms: Arc::clone(&live_rpms),
-            firmware: None,
-            device_mode: None,
-            on_battery,
-            config: config.clone(),
-            display_info,
-            fan1_live_rpm: None,
-            fan2_live_rpm: None,
-            show_fans_power_drawer: false,
-            show_chroma_studio_drawer: false,
-            show_fn_hotkeys_drawer: false,
-            studio_tool: StudioTool::Select,
-            brush_color: [68, 214, 44],
-            key_selection,
-            selected_layer_idx: 0,
-            status_msg: "Ready".to_string(),
-            status_is_err: false,
-            tray,
-            quitting: false,
-            last_telemetry_poll: now,
-            razer_conflict_detected: check_razer_processes_running(),
-            needs_bottom_right_snap: !start_minimized,
-            hide_on_first_frame: start_minimized,
-            osd_ready: false,
-        };
+    let bg_device = Arc::clone(&device);
+    let bg_snap = Arc::clone(&lighting_snapshot);
+    let bg_cfg = Arc::clone(&shared_config);
+    let bg_rpms = Arc::clone(&live_rpms);
+    let _ = effects_io::now_secs();
+    let mut bg_fn_listener = fn_listener;
+    std::thread::spawn(move || {
+        let mut high_res_timer_on = false;
+        let mut last_applied_snap_ver = bg_snap.lock().map(|s| s.version).unwrap_or(0);
+        let mut last_hw_watch = Instant::now();
+        let mut last_rpm_poll = Instant::now() - Duration::from_secs(5);
+        let mut last_reconnect_try = Instant::now() - Duration::from_secs(5);
+        let mut last_touchpad_enabled = osd::is_precision_touchpad_enabled();
+        let mut last_on_battery = is_on_battery_power();
+        let mut last_resume_epoch = power_monitor::resume_epoch();
+        let mut last_power_epoch = power_monitor::power_status_epoch();
+        let mut lighting_turned_off_for_display = false;
+        let mut settled_resting_frame_sent = false;
+        let mut recommit_deadlines: [Option<Instant>; 2] = [
+            Some(Instant::now() + Duration::from_millis(850)),
+            Some(Instant::now() + Duration::from_millis(2400)),
+        ];
 
-        // Connect to hardware ONLY seeding config on the very first run ever (when config.json didn't exist).
-        // On every normal boot / app restart, keep the user's saved config.json intact and push it to EC!
-        app.connect_device(first_run_ever);
+        loop {
+            let seen_wake = power_monitor::engine_wake_gen();
+            let tick_start = Instant::now();
+            let mut force_hw_recommit = false;
+            let mut force_power_recommit = false;
+            let mut notify_ui = false;
 
-        if let Some(saved_hz) = app.config.refresh_rate_hz {
-            let needs_hz_apply = app
-                .display_info
-                .as_ref()
-                .map(|info| info.current_hz != saved_hz && info.available_hz.contains(&saved_hz))
-                .unwrap_or(false);
-            if needs_hz_apply && display::set_refresh_rate(saved_hz).is_ok() {
-                app.display_info = display::get_display_info().ok();
-            }
-        }
-
-        app.apply_power_and_fans();
-        app.apply_lighting();
-        app.apply_fn_primary_mode();
-        app.save_config();
-
-        let _ = set_windows_startup(app.config.apply_on_startup);
-        if let Ok(mut sc) = shared_config.lock() {
-            sc.0 = app.config.clone();
-            sc.1 = false;
-        }
-        if let Ok(mut rpms) = live_rpms.lock() {
-            *rpms = (app.fan1_live_rpm, app.fan2_live_rpm);
-        }
-        osd::start();
-        app.osd_ready = true;
-
-        // Spawn 24/7 background engine thread (lighting keep-alive + Fn hotkeys + tray mode switches + Touchpad/AC OSD).
-        // Runs continuously even when the GUI window is hidden in the system tray!
-        let bg_device = Arc::clone(&device);
-        let bg_snap = Arc::clone(&lighting_snapshot);
-        let bg_cfg = Arc::clone(&shared_config);
-        let bg_rpms = Arc::clone(&live_rpms);
-        let bg_ctx = cc.egui_ctx.clone();
-        let _ = effects_io::now_secs();
-        let mut bg_fn_listener = fn_listener;
-        std::thread::spawn(move || {
-            enable_high_res_timer();
-            let mut last_static_push = Instant::now() - Duration::from_secs(10);
-            let mut last_ui_wake = Instant::now();
-            let mut last_hw_watch = Instant::now();
-            let mut last_rpm_poll = Instant::now();
-            let mut last_touchpad_enabled = osd::is_precision_touchpad_enabled();
-            let mut last_on_battery = is_on_battery_power();
-            let mut lighting_turned_off_for_display = false;
-            loop {
-                let tick_start = Instant::now();
-                // 1) Handle Tray right-click performance mode changes 24/7 (even while hidden in tray)
-                if let Some(ref q_arc) = tray_bg_modes {
-                    let modes: Vec<TrayAction> = q_arc
-                        .lock()
-                        .map(|mut q| q.drain(..).collect())
-                        .unwrap_or_default();
-                    for act in modes {
-                        let requested = match act {
-                            TrayAction::SetBalanced => Some(PerformanceMode::Balanced),
-                            TrayAction::SetSilent => Some(PerformanceMode::Silent),
-                            TrayAction::SetCustom => Some(PerformanceMode::Custom),
-                            _ => None,
-                        };
-                        if let Some(req_mode) = requested {
-                            apply_power_mode_bg(&bg_device, &bg_cfg, req_mode);
+            // 1) Handle Tray right-click actions 24/7
+            let modes: Vec<TrayAction> = tray_bg_modes
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            for act in modes {
+                match act {
+                    TrayAction::SetBalanced => {
+                        apply_power_mode_bg(&bg_device, &bg_cfg, PerformanceMode::Balanced);
+                        notify_ui = true;
+                    }
+                    TrayAction::SetSilent => {
+                        apply_power_mode_bg(&bg_device, &bg_cfg, PerformanceMode::Silent);
+                        notify_ui = true;
+                    }
+                    TrayAction::SetCustom => {
+                        apply_power_mode_bg(&bg_device, &bg_cfg, PerformanceMode::Custom);
+                        notify_ui = true;
+                    }
+                    TrayAction::Quit => {
+                        if let Ok(sc) = bg_cfg.lock() {
+                            let _ = sc.0.save();
                         }
+                        set_high_res_timer(&mut high_res_timer_on, false);
+                        tray::shutdown_tray();
+                        std::process::exit(0);
                     }
                 }
+            }
 
-                // 2) Handle native Fn hotkeys 24/7 (even while hidden in tray)
+                // 2) Handle native Fn hotkeys 24/7 (<1ms wakeup via Condvar)
                 for act in bg_fn_listener.poll() {
                     match act {
                         FnAction::CyclePerformanceMode => {
@@ -235,6 +266,7 @@ impl BladeApp {
                                 .map(|sc| sc.0.performance_mode.next_cycle(on_batt))
                                 .unwrap_or(PerformanceMode::Balanced);
                             apply_power_mode_bg(&bg_device, &bg_cfg, next);
+                            notify_ui = true;
                         }
                         FnAction::CycleRefreshRate => {
                             if let Ok(info) = display::get_display_info() {
@@ -253,13 +285,14 @@ impl BladeApp {
                                             sc.1 = true;
                                             let _ = sc.0.save();
                                         }
+                                        notify_ui = true;
                                     }
                                 }
                             }
                         }
                         FnAction::ToggleTouchpad => {
                             fn_keys::trigger_touchpad_toggle();
-                            std::thread::sleep(Duration::from_millis(120));
+                            std::thread::sleep(Duration::from_millis(90));
                             let now_tp = osd::is_precision_touchpad_enabled();
                             last_touchpad_enabled = now_tp;
                             let label = match now_tp {
@@ -271,37 +304,26 @@ impl BladeApp {
                         }
                         FnAction::HardwareBrightnessChanged(val) => {
                             if !lighting_turned_off_for_display && power_monitor::is_display_on() {
-                                let on_batt = is_on_battery_power();
                                 if let Ok(mut sc) = bg_cfg.lock() {
-                                    if sc.0.two_mode_brightness && on_batt {
-                                        sc.0.brightness_battery = val;
-                                    } else {
-                                        sc.0.brightness = val;
-                                    }
+                                    sc.0.brightness = val;
                                     sc.1 = true;
                                     let _ = sc.0.save();
                                 }
                                 if let Ok(mut s) = bg_snap.lock() {
                                     s.brightness = val;
+                                    s.version = s.version.wrapping_add(1);
                                 }
+                                force_hw_recommit = true;
+                                notify_ui = true;
                                 let pct = ((val as f32 / 255.0) * 100.0).round() as u8;
                                 osd::show("Keyboard Backlight", format!("{pct}%"));
                             }
                         }
                         FnAction::StepKeyboardBrightness(delta) => {
-                            let on_batt = is_on_battery_power();
                             let next = if let Ok(mut sc) = bg_cfg.lock() {
-                                let cur = if sc.0.two_mode_brightness && on_batt {
-                                    sc.0.brightness_battery
-                                } else {
-                                    sc.0.brightness
-                                } as i16;
+                                let cur = sc.0.brightness as i16;
                                 let next = (cur + delta).clamp(0, 255) as u8;
-                                if sc.0.two_mode_brightness && on_batt {
-                                    sc.0.brightness_battery = next;
-                                } else {
-                                    sc.0.brightness = next;
-                                }
+                                sc.0.brightness = next;
                                 sc.1 = true;
                                 let _ = sc.0.save();
                                 Some(next)
@@ -311,12 +333,10 @@ impl BladeApp {
                             if let Some(next) = next {
                                 if let Ok(mut s) = bg_snap.lock() {
                                     s.brightness = next;
+                                    s.version = s.version.wrapping_add(1);
                                 }
-                                if let Ok(mut guard) = bg_device.lock() {
-                                    if let Some(dev) = guard.as_mut() {
-                                        let _ = dev.set_brightness(next);
-                                    }
-                                }
+                                force_hw_recommit = true;
+                                notify_ui = true;
                                 let pct = ((next as f32 / 255.0) * 100.0).round() as u8;
                                 osd::show("Keyboard Backlight", format!("{pct}%"));
                             }
@@ -327,48 +347,41 @@ impl BladeApp {
                     }
                 }
 
-                // 3) Background OSD watcher for Touchpad toggle & AC/DC plug/unplug (works while hidden in tray)
-                if last_hw_watch.elapsed() >= Duration::from_millis(350) {
-                    last_hw_watch = Instant::now();
-                    let cur_tp = osd::is_precision_touchpad_enabled();
-                    if let (Some(prev), Some(now_tp)) = (last_touchpad_enabled, cur_tp) {
-                        if prev != now_tp {
-                            osd::show(
-                                "Touchpad",
-                                if now_tp { "Enabled" } else { "Disabled" },
-                            );
-                        }
+                // 3) System Resume from Sleep / Modern Standby / Hibernate / Windows 11 Fast Startup
+                let cur_resume = power_monitor::resume_epoch();
+                if cur_resume != last_resume_epoch {
+                    last_resume_epoch = cur_resume;
+                    // Force fresh USB HID handle after Sleep / Hibernate / Fast Startup
+                    if let Ok(mut guard) = bg_device.lock() {
+                        *guard = None;
                     }
-                    last_touchpad_enabled = cur_tp;
+                    last_reconnect_try = Instant::now() - Duration::from_secs(5);
+                    force_power_recommit = true;
+                    force_hw_recommit = true;
+                    recommit_deadlines = [
+                        Some(Instant::now() + Duration::from_millis(850)),
+                        Some(Instant::now() + Duration::from_millis(2500)),
+                    ];
+                }
 
-                    let cur_batt = is_on_battery_power();
-                    if cur_batt != last_on_battery {
-                        last_on_battery = cur_batt;
-                        reapply_power_silent_bg(&bg_device, &bg_cfg);
-                        if let Ok(sc) = bg_cfg.lock() {
-                            let new_b = if sc.0.two_mode_brightness && cur_batt {
-                                sc.0.brightness_battery
-                            } else {
-                                sc.0.brightness
-                            };
-                            let new_logo = if sc.0.two_mode_brightness && cur_batt {
-                                sc.0.logo_mode_battery
-                            } else {
-                                sc.0.logo_mode
-                            };
-                            if let Ok(mut s) = bg_snap.lock() {
-                                s.brightness = new_b;
-                                s.logo_mode = new_logo;
-                            }
-                            if !lighting_turned_off_for_display {
-                                if let Ok(mut guard) = bg_device.lock() {
-                                    if let Some(dev) = guard.as_mut() {
-                                        let _ = dev.set_brightness(new_b);
-                                        let _ = dev.set_logo_mode(new_logo);
-                                    }
-                                }
-                            }
+                // 4) Instant AC <-> Battery hot-plug detection (plus delayed EC override at +750ms & +1900ms!)
+                let cur_power_ep = power_monitor::power_status_epoch();
+                let cur_batt = is_on_battery_power();
+                if cur_batt != last_on_battery || cur_power_ep != last_power_epoch {
+                    let source_flipped = cur_batt != last_on_battery;
+                    last_on_battery = cur_batt;
+                    last_power_epoch = cur_power_ep;
+                    force_power_recommit = true;
+                    force_hw_recommit = true;
+                    recommit_deadlines = [
+                        Some(Instant::now() + Duration::from_millis(750)),
+                        Some(Instant::now() + Duration::from_millis(1900)),
+                    ];
+                    if source_flipped {
+                        if let Ok(mut sc) = bg_cfg.lock() {
+                            sc.1 = true;
                         }
+                        notify_ui = true;
                         osd::show(
                             "Power Source",
                             if cur_batt {
@@ -379,110 +392,355 @@ impl BladeApp {
                         );
                     }
                 }
-                let mut is_anim_active = false;
+
+                // 5) Check scheduled delayed hardware re-commits (overrides Razer EC's delayed AC/DC & boot resets)
+                let now_check = Instant::now();
+                for slot in &mut recommit_deadlines {
+                    if let Some(dl) = *slot {
+                        if now_check >= dl {
+                            *slot = None;
+                            force_power_recommit = true;
+                            force_hw_recommit = true;
+                        }
+                    }
+                }
+
+                // 6) Lightweight touchpad status check (every 2.5s while display is on)
+                if power_monitor::is_display_on()
+                    && last_hw_watch.elapsed() >= Duration::from_millis(2500)
+                {
+                    last_hw_watch = Instant::now();
+                    let cur_tp = osd::is_precision_touchpad_enabled();
+                    if let (Some(prev), Some(now_tp)) = (last_touchpad_enabled, cur_tp) {
+                        if prev != now_tp {
+                            osd::show("Touchpad", if now_tp { "Enabled" } else { "Disabled" });
+                        }
+                    }
+                    last_touchpad_enabled = cur_tp;
+                }
+
+                // 7) Auto-reconnect Razer USB HID control interface if disconnected or invalidated by sleep
+                let needs_open = bg_device.lock().map(|g| g.is_none()).unwrap_or(false);
+                if needs_open && last_reconnect_try.elapsed() >= Duration::from_secs(2) {
+                    last_reconnect_try = Instant::now();
+                    if reconnect_blade_device_bg(&bg_device) {
+                        force_power_recommit = true;
+                        force_hw_recommit = true;
+                    }
+                }
+
+                if force_power_recommit {
+                    reapply_power_silent_bg(&bg_device, &bg_cfg);
+                }
+
+                // 8) Smart Zero-Idle-CPU Lighting Engine
+                let mut actively_streaming = false;
+                let mut hid_io_failed = false;
                 let snap = bg_snap.lock().ok().map(|s| s.clone());
                 if let Some(s) = snap {
                     let display_on = power_monitor::is_display_on();
+                    let blank_for_display = s.off_on_display_off && !display_on;
+                    let visible_backlight = !blank_for_display
+                        && s.effect != LightingEffect::Off
+                        && s.brightness > 0;
 
-                    if s.off_on_display_off && !display_on {
-                        // Display just turned OFF -> switch off keyboard backlight & lid logo
+                    let wants_keys = visible_backlight
+                        && (matches!(s.effect, LightingEffect::Reactive | LightingEffect::Ripple)
+                            || (s.effect == LightingEffect::ChromaStudio
+                                && s.profile.uses_key_reactive_or_ripple()));
+                    let wants_audio = visible_backlight && s.effect == LightingEffect::AudioMeter;
+                    effects_io::set_key_effects_active(wants_keys);
+                    effects_io::set_audio_meter_active(wants_audio);
+
+                    if blank_for_display {
                         if !lighting_turned_off_for_display {
                             lighting_turned_off_for_display = true;
                             if let Ok(mut guard) = bg_device.lock() {
                                 if let Some(dev) = guard.as_mut() {
+                                    dev.reset_custom_frame_mode();
                                     let _ = dev.set_brightness(0);
+                                    let _ = dev.set_hardware_matrix_effect(
+                                        LightingEffect::Off,
+                                        s.rgb_color1,
+                                        s.rgb_color2,
+                                        s.effect_speed,
+                                    );
                                     let _ = dev.set_logo_mode(LogoMode::Off);
                                 }
                             }
                         }
                     } else {
-                        // Display is ON (or feature disabled)
                         if lighting_turned_off_for_display {
-                            // Display / system just woke back ON -> restore EC power/boost/fan + brightness + logo + immediate frame
                             lighting_turned_off_for_display = false;
-                            last_static_push = Instant::now() - Duration::from_secs(10);
+                            force_hw_recommit = true;
                             reapply_power_silent_bg(&bg_device, &bg_cfg);
-                            if let Ok(mut guard) = bg_device.lock() {
-                                if let Some(dev) = guard.as_mut() {
-                                    dev.reset_custom_frame_mode();
-                                    let _ = dev.set_brightness(s.brightness);
-                                    let _ = dev.set_logo_mode(s.logo_mode);
-                                }
-                            }
+                            recommit_deadlines[0] =
+                                Some(Instant::now() + Duration::from_millis(750));
                         }
 
-                        let is_anim = match s.effect {
-                            LightingEffect::ChromaStudio => s.profile.has_animated_layer(),
-                            other => is_animated_lighting_effect(other),
-                        };
-                        is_anim_active = is_anim && s.effect != LightingEffect::Off;
+                        let snap_changed = s.version != last_applied_snap_ver;
+                        let need_apply = snap_changed || force_hw_recommit;
+                        let active_logo = s.active_logo(cur_batt);
 
-                        let should_push = if s.effect == LightingEffect::Off {
-                            false
-                        } else if is_anim {
-                            true
+                        if s.effect == LightingEffect::Off || s.brightness == 0 {
+                            // Hardware OFF: 0% CPU, 0 USB frames/sec, guaranteed Off even across sleep/reboot/AC-DC!
+                            if need_apply {
+                                if let Ok(mut guard) = bg_device.lock() {
+                                    if let Some(dev) = guard.as_mut() {
+                                        dev.reset_custom_frame_mode();
+                                        if dev.set_brightness(0).is_err()
+                                            || dev
+                                                .set_hardware_matrix_effect(
+                                                    LightingEffect::Off,
+                                                    s.rgb_color1,
+                                                    s.rgb_color2,
+                                                    s.effect_speed,
+                                                )
+                                                .is_err()
+                                            || dev.set_logo_mode(active_logo).is_err()
+                                        {
+                                            hid_io_failed = true;
+                                        } else {
+                                            last_applied_snap_ver = s.version;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if !is_animated_lighting_effect(s.effect) {
+                            // Hardware Native Static (`0x03 0x0A [0x06, R, G, B]`): 0% CPU, 0 USB frames/sec!
+                            if need_apply {
+                                if let Ok(mut guard) = bg_device.lock() {
+                                    if let Some(dev) = guard.as_mut() {
+                                        dev.reset_custom_frame_mode();
+                                        if dev.set_brightness(s.brightness).is_err()
+                                            || dev
+                                                .set_hardware_matrix_effect(
+                                                    LightingEffect::Static,
+                                                    s.rgb_color1,
+                                                    s.rgb_color2,
+                                                    s.effect_speed,
+                                                )
+                                                .is_err()
+                                            || dev.set_logo_mode(active_logo).is_err()
+                                        {
+                                            hid_io_failed = true;
+                                        } else {
+                                            last_applied_snap_ver = s.version;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if s.effect == LightingEffect::ChromaStudio
+                            && !s.profile.has_animated_layer()
+                        {
+                            // Static per-key Chroma Studio profile: push 80-key matrix ONCE when changed/woken (0 USB spam!)
+                            if need_apply {
+                                let frame = s.profile.render_matrix(effects_io::now_secs());
+                                if let Ok(mut guard) = bg_device.lock() {
+                                    if let Some(dev) = guard.as_mut() {
+                                        dev.reset_custom_frame_mode();
+                                        if dev.set_brightness(s.brightness).is_err()
+                                            || dev.apply_chroma_matrix(&frame).is_err()
+                                            || dev.set_logo_mode(active_logo).is_err()
+                                        {
+                                            hid_io_failed = true;
+                                        } else {
+                                            last_applied_snap_ver = s.version;
+                                        }
+                                    }
+                                }
+                            }
                         } else {
-                            // Static keep-alive refresh every 350ms so the keyboard controller never times out while display is ON
-                            last_static_push.elapsed() >= Duration::from_millis(350)
-                        };
+                            // Animated effects: check whether effect is demand-driven (Reactive / Ripple / AudioMeter)
+                            let demand_driven = matches!(
+                                s.effect,
+                                LightingEffect::Reactive
+                                    | LightingEffect::Ripple
+                                    | LightingEffect::AudioMeter
+                            ) || (s.effect == LightingEffect::ChromaStudio
+                                && !s.profile.has_continuous_animation()
+                                && s.profile.uses_key_reactive_or_ripple());
 
-                        if should_push {
-                            last_static_push = Instant::now();
-                            let t = effects_io::now_secs();
-                            let frame = if s.effect == LightingEffect::ChromaStudio {
-                                s.profile.render_matrix(t)
+                            if need_apply {
+                                settled_resting_frame_sent = false;
+                                if let Ok(mut guard) = bg_device.lock() {
+                                    if let Some(dev) = guard.as_mut() {
+                                        dev.reset_custom_frame_mode();
+                                        if dev.set_brightness(s.brightness).is_err()
+                                            || dev.set_logo_mode(active_logo).is_err()
+                                        {
+                                            hid_io_failed = true;
+                                        } else {
+                                            last_applied_snap_ver = s.version;
+                                        }
+                                    }
+                                }
+                            }
+
+                            let demand_active = if !demand_driven {
+                                true
+                            } else if s.effect == LightingEffect::AudioMeter {
+                                let (lvl, hold) = effects_io::get_live_audio_levels();
+                                lvl > 0.005 || hold > 0.01
                             } else {
-                                render_quick_effect_matrix(
-                                    s.effect,
-                                    t,
-                                    s.effect_speed,
-                                    s.rgb_color1,
-                                    s.rgb_color2,
-                                )
+                                effects_io::has_recent_key_activity(2400)
                             };
-                            if let Ok(mut guard) = bg_device.lock() {
-                                if let Some(dev) = guard.as_mut() {
-                                    let _ = dev.apply_chroma_matrix(&frame);
+
+                            let should_push_frame = if demand_active {
+                                actively_streaming = true;
+                                settled_resting_frame_sent = false;
+                                true
+                            } else if !settled_resting_frame_sent {
+                                actively_streaming = false;
+                                true
+                            } else {
+                                actively_streaming = false;
+                                false
+                            };
+
+                            if should_push_frame && !hid_io_failed {
+                                let t = effects_io::now_secs();
+                                let frame = if s.effect == LightingEffect::ChromaStudio {
+                                    s.profile.render_matrix(t)
+                                } else {
+                                    render_quick_effect_matrix(
+                                        s.effect,
+                                        t,
+                                        s.effect_speed,
+                                        s.rgb_color1,
+                                        s.rgb_color2,
+                                    )
+                                };
+                                if let Ok(mut guard) = bg_device.lock() {
+                                    if let Some(dev) = guard.as_mut() {
+                                        if dev.apply_chroma_matrix(&frame).is_err() {
+                                            hid_io_failed = true;
+                                        } else if !demand_active {
+                                            settled_resting_frame_sent = true;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                // Poll live fan RPM cleanly in-between completed lighting frames (every 2.5s)
-                if last_rpm_poll.elapsed() >= Duration::from_millis(2500) {
+                if hid_io_failed {
+                    if let Ok(mut guard) = bg_device.lock() {
+                        *guard = None;
+                    }
+                }
+
+                // Enable 1ms Windows kernel timer ONLY while actively streaming 25 FPS lighting!
+                set_high_res_timer(&mut high_res_timer_on, actively_streaming);
+
+                // 9) Poll live fan RPM ONLY when the UI window is actually visible & desktop is unlocked!
+                let ui_awake = tray::is_window_visible()
+                    && power_monitor::is_display_on()
+                    && power_monitor::is_session_unlocked();
+
+                if ui_awake && last_rpm_poll.elapsed() >= Duration::from_millis(2500) {
                     last_rpm_poll = Instant::now();
                     if let Ok(mut guard) = bg_device.lock() {
                         if let Some(dev) = guard.as_mut() {
                             let f1 = dev.get_live_fan_rpm(1).ok();
                             let f2 = dev.get_live_fan_rpm(2).ok();
                             if let Ok(mut rpms) = bg_rpms.lock() {
-                                *rpms = (f1, f2);
+                                if *rpms != (f1, f2) {
+                                    *rpms = (f1, f2);
+                                    notify_ui = true;
+                                }
                             }
                         }
                     }
                 }
 
-                // Periodically wake up the event loop so tray clicks and live RPM update
-                if last_ui_wake.elapsed() >= Duration::from_millis(120) {
-                    last_ui_wake = Instant::now();
-                    bg_ctx.request_repaint();
+                if notify_ui && ui_awake {
+                    tray::request_ui_repaint_if_visible();
                 }
 
-                // Exact 25 FPS (40ms total period, matching Synapse 4 `createLightingEngine(fps: 25)`)
-                let target_period = if is_anim_active {
-                    Duration::from_millis(40)
+                // 10) Adaptive Condvar wait: 40ms (25 FPS) ONLY during active animation; deep 5s sleep in tray!
+                let mut wait_dur = if actively_streaming {
+                    Duration::from_millis(40).saturating_sub(tick_start.elapsed())
+                } else if !power_monitor::is_display_on() {
+                    Duration::from_secs(10)
+                } else if ui_awake {
+                    Duration::from_millis(2500)
                 } else {
-                    Duration::from_millis(50)
+                    Duration::from_secs(5)
                 };
-                let spent = tick_start.elapsed();
-                if spent < target_period {
-                    std::thread::sleep(target_period - spent);
+
+                let now_after = Instant::now();
+                for dl in recommit_deadlines.iter().flatten() {
+                    let rem = dl.saturating_duration_since(now_after);
+                    if rem < wait_dur {
+                        wait_dur = rem;
+                    }
                 }
+
+                power_monitor::wait_engine_since(seen_wake, wait_dur);
             }
         });
 
-        app
+    SharedCore {
+        device,
+        lighting_snapshot,
+        shared_config,
+        live_rpms,
+        init_status,
+    }
+}
+
+impl BladeApp {
+    fn from_core(cc: &eframe::CreationContext<'_>, core: SharedCore) -> Self {
+        apply_ghelper_theme(&cc.egui_ctx);
+        tray::set_active_egui_ctx(Some(cc.egui_ctx.clone()));
+
+        let config = core
+            .shared_config
+            .lock()
+            .map(|sc| sc.0.clone())
+            .unwrap_or_else(|_| AppConfig::load());
+        let (fan1_live_rpm, fan2_live_rpm) =
+            core.live_rpms.lock().map(|r| *r).unwrap_or((None, None));
+        let (firmware, device_mode, status_msg, status_is_err) = core
+            .init_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or((None, None, "Ready".to_string(), false));
+
+        let mut key_selection = [[false; MATRIX_COLS]; MATRIX_ROWS];
+        for k in BLADE_15_KEYS {
+            key_selection[k.dev_row][k.dev_col] = true;
+        }
+
+        Self {
+            device: core.device,
+            lighting_snapshot: core.lighting_snapshot,
+            shared_config: core.shared_config,
+            live_rpms: core.live_rpms,
+            firmware,
+            device_mode,
+            on_battery: is_on_battery_power(),
+            config,
+            display_info: display::get_display_info().ok(),
+            fan1_live_rpm,
+            fan2_live_rpm,
+            show_fans_power_drawer: false,
+            show_chroma_studio_drawer: false,
+            show_fn_hotkeys_drawer: false,
+            studio_tool: StudioTool::Select,
+            brush_color: [68, 214, 44],
+            key_selection,
+            selected_layer_idx: 0,
+            status_msg,
+            status_is_err,
+            last_telemetry_poll: Instant::now(),
+            razer_conflict_detected: check_razer_processes_running(),
+            needs_bottom_right_snap: true,
+            focus_on_first_frame: true,
+            osd_ready: true,
+        }
     }
 
     fn set_ok(&mut self, msg: impl Into<String>) {
@@ -500,50 +758,24 @@ impl BladeApp {
             .config
             .active_chroma_profile
             .min(self.config.chroma_profiles.len().saturating_sub(1));
-        let brightness = self.current_brightness();
-        let logo_mode = self.current_logo_mode();
         if let Ok(mut snap) = self.lighting_snapshot.lock() {
+            snap.version = snap.version.wrapping_add(1);
             snap.effect = self.config.lighting_effect;
             snap.profile = self.config.chroma_profiles[p_idx].clone();
             snap.rgb_color1 = self.config.rgb_color1;
             snap.rgb_color2 = self.config.rgb_color2;
             snap.effect_speed = self.config.effect_speed;
-            snap.brightness = brightness;
-            snap.logo_mode = logo_mode;
+            snap.brightness = self.config.brightness;
+            snap.logo_mode_ac = self.config.logo_mode;
+            snap.logo_mode_dc = self.config.logo_mode_battery;
+            snap.two_mode_logo = self.config.two_mode_logo;
             snap.off_on_display_off = self.config.off_on_display_off;
         }
-    }
-
-    fn current_brightness_mut(&mut self) -> &mut u8 {
-        if self.config.two_mode_brightness && self.on_battery {
-            &mut self.config.brightness_battery
-        } else {
-            &mut self.config.brightness
-        }
-    }
-
-    fn current_brightness(&self) -> u8 {
-        if self.config.two_mode_brightness && self.on_battery {
-            self.config.brightness_battery
-        } else {
-            self.config.brightness
-        }
-    }
-
-    fn current_logo_mode_mut(&mut self) -> &mut LogoMode {
-        if self.config.two_mode_brightness && self.on_battery {
-            &mut self.config.logo_mode_battery
-        } else {
-            &mut self.config.logo_mode
-        }
+        power_monitor::wake_engine();
     }
 
     fn current_logo_mode(&self) -> LogoMode {
-        if self.config.two_mode_brightness && self.on_battery {
-            self.config.logo_mode_battery
-        } else {
-            self.config.logo_mode
-        }
+        self.config.logo_for_power(self.on_battery)
     }
 
     fn save_config(&self) {
@@ -554,9 +786,8 @@ impl BladeApp {
     }
 
     fn quit_cleanly(&mut self) -> ! {
-        self.quitting = true;
         self.save_config();
-        self.tray = None;
+        tray::shutdown_tray();
         std::process::exit(0);
     }
 
@@ -594,14 +825,10 @@ impl BladeApp {
                         }
                     }
                     if let Ok(b) = dev.get_brightness() {
-                        if self.on_battery && self.config.two_mode_brightness {
-                            self.config.brightness_battery = b;
-                        } else {
-                            self.config.brightness = b;
-                        }
+                        self.config.brightness = b;
                     }
                     if let Ok(logo) = dev.get_logo_mode() {
-                        if self.on_battery && self.config.two_mode_brightness {
+                        if self.on_battery && self.config.two_mode_logo {
                             self.config.logo_mode_battery = logo;
                         } else {
                             self.config.logo_mode = logo;
@@ -709,14 +936,12 @@ impl BladeApp {
 
     fn apply_lighting(&mut self) {
         self.on_battery = is_on_battery_power();
-        self.sync_lighting_snapshot();
         let elapsed = effects_io::now_secs();
         let profile_idx = self
             .config
             .active_chroma_profile
             .min(self.config.chroma_profiles.len().saturating_sub(1));
-        let studio_matrix = self.config.chroma_profiles[profile_idx].render_matrix(elapsed);
-        let brightness = self.current_brightness();
+        let brightness = self.config.brightness;
         let logo_mode = self.current_logo_mode();
         let effect = self.config.lighting_effect;
         let c1 = self.config.rgb_color1;
@@ -729,20 +954,29 @@ impl BladeApp {
                 .as_mut()
                 .ok_or_else(|| "Device not connected".to_string())?;
 
-            dev.set_brightness(brightness)?;
-
-            if effect == LightingEffect::Off {
+            dev.reset_custom_frame_mode();
+            if effect == LightingEffect::Off || brightness == 0 {
+                dev.set_brightness(0)?;
                 dev.set_hardware_matrix_effect(LightingEffect::Off, c1, c2, spd)?;
+            } else if effect == LightingEffect::Static {
+                dev.set_brightness(brightness)?;
+                dev.set_hardware_matrix_effect(LightingEffect::Static, c1, c2, spd)?;
             } else if effect == LightingEffect::ChromaStudio {
+                let studio_matrix =
+                    self.config.chroma_profiles[profile_idx].render_matrix(elapsed);
+                dev.set_brightness(brightness)?;
                 dev.apply_chroma_matrix(&studio_matrix)?;
             } else {
                 let matrix = render_quick_effect_matrix(effect, elapsed, spd, c1, c2);
+                dev.set_brightness(brightness)?;
                 dev.apply_chroma_matrix(&matrix)?;
             }
 
             dev.set_logo_mode(logo_mode)?;
             Ok(())
         })();
+
+        self.sync_lighting_snapshot();
 
         match res {
             Ok(()) => {
@@ -812,68 +1046,43 @@ impl BladeApp {
             }
         }
     }
-
-    fn handle_tray_events(&mut self, ctx: &egui::Context) {
-        let action = self.tray.as_ref().and_then(|t| t.poll_action());
-        if let Some(act) = action {
-            match act {
-                TrayAction::ShowWindow => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    self.needs_bottom_right_snap = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                TrayAction::SetBalanced => {
-                    self.config.performance_mode = PerformanceMode::Balanced;
-                    self.apply_power_and_fans();
-                }
-                TrayAction::SetSilent => {
-                    self.config.performance_mode = PerformanceMode::Silent;
-                    self.apply_power_and_fans();
-                }
-                TrayAction::SetCustom => {
-                    self.config.performance_mode = PerformanceMode::Custom;
-                    self.apply_power_and_fans();
-                }
-                TrayAction::Quit => {
-                    self.quit_cleanly();
-                }
-            }
-        }
-    }
 }
 
 impl eframe::App for BladeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.hide_on_first_frame {
-            self.hide_on_first_frame = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // Early exit if minimized to taskbar (`—`): zero UI work, zero request_repaint!
+        let is_min = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        tray::set_window_visible(!is_min);
+        if is_min {
             return;
         }
+
+        // Note: clicking `✕` is NOT canceled with `CancelClose`!
+        // Instead, `eframe::run_native` (`run_and_return: true`) cleanly destroys the OpenGL window
+        // and parks the main thread inside `WaitForSingleObject` at 0.000% CPU until reopened from tray!
+        if ctx.input(|i| i.viewport().close_requested()) {
+            tray::set_window_visible(false);
+            return;
+        }
+
         self.sync_from_background();
-        self.handle_tray_events(ctx);
 
         if self.needs_bottom_right_snap && snap_window_to_bottom_right(ctx) {
             self.needs_bottom_right_snap = false;
         }
-
-        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if self.focus_on_first_frame && !self.needs_bottom_right_snap {
+            self.focus_on_first_frame = false;
+            tray::show_window_native(WINDOW_TITLE);
         }
 
+        if let Ok(rpms) = self.live_rpms.lock() {
+            self.fan1_live_rpm = rpms.0;
+            self.fan2_live_rpm = rpms.1;
+        }
         if self.last_telemetry_poll.elapsed() >= Duration::from_secs(2) {
             self.last_telemetry_poll = Instant::now();
-            if let Ok(rpms) = self.live_rpms.lock() {
-                self.fan1_live_rpm = rpms.0;
-                self.fan2_live_rpm = rpms.1;
-            }
-            let now_battery = is_on_battery_power();
-            if now_battery != self.on_battery {
-                self.on_battery = now_battery;
-                self.apply_power_and_fans();
-                self.apply_lighting();
-            }
+            self.on_battery = is_on_battery_power();
+            self.display_info = display::get_display_info().ok();
         }
 
         let green = egui::Color32::from_rgb(68, 214, 44);
@@ -1307,12 +1516,12 @@ impl BladeApp {
         );
     }
 
-    /// CARD 2: G-Helper Laptop Screen (`60Hz | 240Hz`)
+    /// CARD 2: G-Helper Internal Laptop Screen (`60Hz | 240Hz`, strictly built-in eDP panel only!)
     fn ui_ghelper_screen_card(
         &mut self,
         ui: &mut egui::Ui,
         green: egui::Color32,
-        _muted: egui::Color32,
+        muted: egui::Color32,
     ) {
         let title = if let Some(ref info) = self.display_info {
             format!(
@@ -1320,31 +1529,36 @@ impl BladeApp {
                 info.width, info.height, info.current_hz
             )
         } else {
-            "Laptop Screen   [Fn + R]".to_string()
+            "Laptop Screen (External Display Mode)".to_string()
         };
 
         ghelper_card(ui, &title, |ui| {
             if let Some(info) = self.display_info.clone() {
                 let inner_w = ui.available_width().max(240.0);
                 let gap = 6.0_f32;
-                let count = info.available_hz.len().max(1) as f32;
+                let n = info.available_hz.len();
+                let count = n.max(1) as f32;
                 let tile_w = (inner_w - gap * (count - 1.0)) / count;
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for hz in info.available_hz {
                         let active = info.current_hz == hz;
-                        let lbl = if hz <= 60 {
-                            format!("{hz} Hz (Battery Saver)")
+                        let lbl = if n <= 2 {
+                            if hz <= 60 {
+                                format!("{hz} Hz (Battery Saver)")
+                            } else {
+                                format!("{hz} Hz (Max Refresh)")
+                            }
                         } else {
-                            format!("{hz} Hz (Max Refresh)")
+                            format!("{hz} Hz")
                         };
                         if ghelper_tile_button(
                             ui,
                             &lbl,
                             active,
                             true,
-                            egui::vec2(tile_w, 32.0),
+                            egui::vec2(tile_w, 30.0),
                             green,
                         )
                         .clicked()
@@ -1354,7 +1568,7 @@ impl BladeApp {
                                     self.config.refresh_rate_hz = Some(hz);
                                     self.save_config();
                                     self.display_info = display::get_display_info().ok();
-                                    self.set_ok(format!("Screen Refresh Rate: {hz} Hz"));
+                                    self.set_ok(format!("Laptop Screen: {hz} Hz"));
                                     osd::show("Refresh Rate", format!("{hz} Hz"));
                                 }
                                 Err(e) => self.set_err(e),
@@ -1362,11 +1576,19 @@ impl BladeApp {
                         }
                     }
                 });
+            } else {
+                ui.label(
+                    egui::RichText::new(
+                        "Вбудований екран ноутбука вимкнено (зовнішній монітор не чіпаємо).",
+                    )
+                    .size(11.5)
+                    .color(muted),
+                );
             }
         });
     }
 
-    /// CARD 3: G-Helper Laptop Backlight, Brightness, Lid Logo & expandable Chroma Studio
+    /// CARD 3: G-Helper Laptop Backlight, Unified Brightness, Dual AC/Battery Lid Logo & Chroma Studio
     fn ui_ghelper_backlight_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -1374,7 +1596,7 @@ impl BladeApp {
         blue: egui::Color32,
         muted: egui::Color32,
     ) {
-        let b_val = self.current_brightness();
+        let b_val = self.config.brightness;
         let pct = ((b_val as f32 / 255.0) * 100.0).round() as u8;
 
         ghelper_card(
@@ -1549,7 +1771,7 @@ impl BladeApp {
 
                 ui.add_space(8.0);
 
-                // Brightness row: 4 equal preset tiles [Off | 33% | 66% | 100%]
+                // Unified Brightness row: 4 equal preset tiles [Off | 33% | 66% | 100%]
                 let w4 = (inner_w - gap * 3.0) / 4.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
@@ -1570,7 +1792,7 @@ impl BladeApp {
                         )
                         .clicked()
                         {
-                            *self.current_brightness_mut() = raw;
+                            self.config.brightness = raw;
                             changed = true;
                         }
                     }
@@ -1585,14 +1807,16 @@ impl BladeApp {
                     );
                     ui.spacing_mut().slider_width = (inner_w - 115.0).max(140.0);
                     let slider = ui.add(
-                        egui::Slider::new(self.current_brightness_mut(), 0..=255)
-                            .show_value(false),
+                        egui::Slider::new(&mut self.config.brightness, 0..=255).show_value(false),
                     );
                     if slider.drag_stopped() || slider.lost_focus() {
                         changed = true;
                     } else if slider.changed() {
-                        let live_b = self.current_brightness();
+                        let live_b = self.config.brightness;
                         self.sync_lighting_snapshot();
+                        if let Ok(mut sc) = self.shared_config.lock() {
+                            sc.0.brightness = live_b;
+                        }
                         if let Ok(mut guard) = self.device.lock() {
                             if let Some(dev) = guard.as_mut() {
                                 let _ = dev.set_brightness(live_b);
@@ -1603,25 +1827,84 @@ impl BladeApp {
 
                 ui.add_space(6.0);
 
-                let cur_logo = self.current_logo_mode();
+                // Dual-mode Lid Logo controls: separate AC & Battery (DC) rows
+                self.config.two_mode_logo = true;
+                let logo_lbl_w = 88.0_f32;
+                let logo_tile_w = ((inner_w - logo_lbl_w - gap * 3.0) / 3.0).max(52.0);
+
+                // Row 1: Lid Logo on AC Power
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
+                    let ac_tag = if !self.on_battery {
+                        "Logo (AC) ●"
+                    } else {
+                        "Logo (AC):"
+                    };
+                    ui.allocate_ui(egui::vec2(logo_lbl_w, 26.0), |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(ac_tag)
+                                    .size(11.5)
+                                    .color(if !self.on_battery { green } else { muted }),
+                            );
+                        });
+                    });
                     for (m, lbl) in [
-                        (LogoMode::Off, "Lid Logo: Off"),
-                        (LogoMode::Static, "Lid Logo: Static"),
-                        (LogoMode::Breathing, "Lid Logo: Breathing"),
+                        (LogoMode::Off, "Off"),
+                        (LogoMode::Static, "Static"),
+                        (LogoMode::Breathing, "Breathing"),
                     ] {
                         if ghelper_tile_button(
                             ui,
                             lbl,
-                            cur_logo == m,
+                            self.config.logo_mode == m,
                             true,
-                            egui::vec2(w3, 28.0),
+                            egui::vec2(logo_tile_w, 26.0),
                             green,
                         )
                         .clicked()
                         {
-                            *self.current_logo_mode_mut() = m;
+                            self.config.logo_mode = m;
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+
+                // Row 2: Lid Logo on Battery (DC)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let dc_tag = if self.on_battery {
+                        "Logo (Batt) ●"
+                    } else {
+                        "Logo (Batt):"
+                    };
+                    ui.allocate_ui(egui::vec2(logo_lbl_w, 26.0), |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(dc_tag)
+                                    .size(11.5)
+                                    .color(if self.on_battery { green } else { muted }),
+                            );
+                        });
+                    });
+                    for (m, lbl) in [
+                        (LogoMode::Off, "Off"),
+                        (LogoMode::Static, "Static"),
+                        (LogoMode::Breathing, "Breathing"),
+                    ] {
+                        if ghelper_tile_button(
+                            ui,
+                            lbl,
+                            self.config.logo_mode_battery == m,
+                            true,
+                            egui::vec2(logo_tile_w, 26.0),
+                            green,
+                        )
+                        .clicked()
+                        {
+                            self.config.logo_mode_battery = m;
                             changed = true;
                         }
                     }
@@ -1637,15 +1920,6 @@ impl BladeApp {
                 {
                     self.sync_lighting_snapshot();
                     self.save_config();
-                }
-                if ui
-                    .checkbox(
-                        &mut self.config.two_mode_brightness,
-                        "Окрема яскравість і логотип при роботі від батареї (AC / DC)",
-                    )
-                    .changed()
-                {
-                    changed = true;
                 }
 
                 if changed {
@@ -1786,6 +2060,9 @@ impl BladeApp {
 
                 ui.add_space(6.0);
                 let elapsed = effects_io::now_secs();
+                if self.config.chroma_profiles[p_idx].has_animated_layer() {
+                    ui.ctx().request_repaint_after(Duration::from_millis(40));
+                }
                 let preview_matrix = self.config.chroma_profiles[p_idx].render_matrix(elapsed);
                 let painted = draw_keyboard_canvas(
                     ui,
@@ -2138,26 +2415,84 @@ fn ghelper_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut e
         });
 }
 
+/// Zero-subprocess native Win32 Toolhelp32 process check (<0.2 ms, never spawns `tasklist.exe`).
 fn check_razer_processes_running() -> bool {
-    if let Ok(out) = Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq RazerAppEngine.exe", "/NH"])
-        .output()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        if s.contains("RazerAppEngine.exe") {
-            return true;
-        }
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
     }
-    if let Ok(out) = Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq razerwdl.exe", "/NH"])
-        .output()
-    {
-        let s = String::from_utf8_lossy(&out.stdout);
-        if s.contains("razerwdl.exe") {
-            return true;
-        }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
     }
-    false
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap == 0 {
+            return false;
+        }
+        let mut entry: ProcessEntry32W = std::mem::zeroed();
+        entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+
+        let mut found = false;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..len]);
+                if name.eq_ignore_ascii_case("RazerAppEngine.exe")
+                    || name.eq_ignore_ascii_case("razerwdl.exe")
+                {
+                    found = true;
+                    break;
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+fn reconnect_blade_device_bg(device: &Arc<Mutex<Option<BladeDevice>>>) -> bool {
+    let conflict = check_razer_processes_running();
+    match BladeDevice::open() {
+        Ok(mut dev) => {
+            if !conflict {
+                if let Ok((m, _)) = dev.get_device_mode() {
+                    if m != 0x00 {
+                        let _ = dev.set_device_mode(0x00, 0x00);
+                    }
+                }
+            }
+            if let Ok(mut guard) = device.lock() {
+                *guard = Some(dev);
+            }
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn apply_power_mode_bg(
@@ -2255,13 +2590,23 @@ fn reapply_power_silent_bg(
     }
 }
 
-fn enable_high_res_timer() {
+/// Dynamically toggles Windows 1ms kernel timer ONLY while 25 FPS animation is actively streaming.
+fn set_high_res_timer(currently_on: &mut bool, want_on: bool) {
     #[link(name = "winmm")]
     extern "system" {
         fn timeBeginPeriod(u_period: u32) -> u32;
+        fn timeEndPeriod(u_period: u32) -> u32;
     }
-    unsafe {
-        let _ = timeBeginPeriod(1);
+    if want_on && !*currently_on {
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        *currently_on = true;
+    } else if !want_on && *currently_on {
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+        *currently_on = false;
     }
 }
 
@@ -2302,16 +2647,136 @@ fn apply_windows_power_overlay(mode: PerformanceMode) {
     }
 }
 
+/// Zero-subprocess native Win32 laptop panel brightness adjustment via `\\.\LCD` (`ntddvdeo.h` IOCTL, <0.3 ms!).
 fn step_windows_screen_brightness(delta: i16) {
-    let script = format!(
-        "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction SilentlyContinue; \
-         if ($m) {{ $next = [Math]::Clamp([int]$m.CurrentBrightness + ({delta}), 0, 100); \
-         Invoke-CimMethod -InputObject (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods) \
-         -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness=[byte]$next}} | Out-Null }}"
-    );
-    let _ = Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-        .spawn();
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    const IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS: u32 = 0x0023_0494;
+    const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+    const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+
+    #[repr(C)]
+    struct DisplayBrightness {
+        uc_display_policy: u8,
+        uc_ac_brightness: u8,
+        uc_dc_brightness: u8,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            h_device: isize,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const core::ffi::c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut core::ffi::c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let path: Vec<u16> = "\\\\.\\LCD\0".encode_utf16().collect();
+    unsafe {
+        let h = CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            0,
+        );
+        if h == INVALID_HANDLE_VALUE || h == 0 {
+            return;
+        }
+
+        let mut cur = DisplayBrightness {
+            uc_display_policy: 0,
+            uc_ac_brightness: 50,
+            uc_dc_brightness: 50,
+        };
+        let mut bytes: u32 = 0;
+        let ok_q = DeviceIoControl(
+            h,
+            IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+            std::ptr::null(),
+            0,
+            &mut cur as *mut DisplayBrightness as *mut core::ffi::c_void,
+            std::mem::size_of::<DisplayBrightness>() as u32,
+            &mut bytes,
+            std::ptr::null_mut(),
+        );
+
+        if ok_q != 0 {
+            let active_val = if is_on_battery_power() {
+                cur.uc_dc_brightness
+            } else {
+                cur.uc_ac_brightness
+            };
+            let mut target = (active_val as i16 + delta).clamp(0, 100) as u8;
+
+            // Snap to closest supported panel level if driver reports supported table
+            let mut levels = [0u8; 256];
+            let mut lvl_bytes: u32 = 0;
+            if DeviceIoControl(
+                h,
+                IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS,
+                std::ptr::null(),
+                0,
+                levels.as_mut_ptr() as *mut core::ffi::c_void,
+                levels.len() as u32,
+                &mut lvl_bytes,
+                std::ptr::null_mut(),
+            ) != 0
+                && lvl_bytes > 0
+            {
+                let valid = &levels[..(lvl_bytes as usize).min(levels.len())];
+                if let Some(&best) = valid
+                    .iter()
+                    .min_by_key(|&&v| (v as i16 - target as i16).abs())
+                {
+                    target = best;
+                }
+            }
+
+            let req = DisplayBrightness {
+                uc_display_policy: 0x03, // DISPLAYPOLICY_BOTH
+                uc_ac_brightness: target,
+                uc_dc_brightness: target,
+            };
+            if DeviceIoControl(
+                h,
+                IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+                &req as *const DisplayBrightness as *const core::ffi::c_void,
+                std::mem::size_of::<DisplayBrightness>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes,
+                std::ptr::null_mut(),
+            ) != 0
+            {
+                osd::show("Screen Brightness", format!("{target}%"));
+            }
+        }
+
+        CloseHandle(h);
+    }
 }
 
 fn apply_ghelper_theme(ctx: &egui::Context) {
@@ -2497,39 +2962,57 @@ fn acquire_single_instance_mutex() -> Option<isize> {
 
 fn main() -> eframe::Result<()> {
     let Some(_instance_guard) = acquire_single_instance_mutex() else {
-        // Another instance is already running in the tray -> pop its window open and exit cleanly!
+        // Primary instance is already running in the tray -> signal it to open its UI window and exit!
+        tray::signal_show_window_event();
         tray::show_window_native(WINDOW_TITLE);
         return Ok(());
     };
 
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    let (icon_rgba, icon_w, icon_h) = tray::generate_icon_rgba();
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([420.0, 445.0])
-        .with_min_inner_size([380.0, 360.0])
-        .with_title(WINDOW_TITLE)
-        .with_visible(!start_minimized)
-        .with_icon(std::sync::Arc::new(egui::IconData {
-            rgba: icon_rgba,
-            width: icon_w,
-            height: icon_h,
-        }));
+    let show_event = tray::create_show_window_event(!start_minimized);
+    let core = init_core_engine();
 
-    if start_minimized {
-        viewport = viewport.with_position([-10000.0, -10000.0]);
-    } else if let Some(pos) = initial_bottom_right_pos(420.0, 445.0) {
-        viewport = viewport.with_position(pos);
+    loop {
+        // Park main thread inside Win32 WaitForSingleObject(..., INFINITE) at 0.000% CPU (no OpenGL, no winit!)
+        // until opened at launch, double-clicked in tray, or woken by launching blade-ctl.exe again.
+        tray::wait_for_show_window_event(show_event);
+
+        let (icon_rgba, icon_w, icon_h) = tray::generate_icon_rgba();
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_inner_size([420.0, 445.0])
+            .with_min_inner_size([380.0, 360.0])
+            .with_title(WINDOW_TITLE)
+            .with_icon(Arc::new(egui::IconData {
+                rgba: icon_rgba,
+                width: icon_w,
+                height: icon_h,
+            }));
+
+        if let Some(pos) = initial_bottom_right_pos(420.0, 445.0) {
+            viewport = viewport.with_position(pos);
+        }
+
+        let options = eframe::NativeOptions {
+            viewport,
+            persist_window: false,
+            run_and_return: true,
+            ..Default::default()
+        };
+
+        let core_for_ui = core.clone();
+        tray::set_window_open(true);
+        tray::set_window_visible(true);
+        power_monitor::wake_engine();
+
+        let _ = eframe::run_native(
+            "Blade Control",
+            options,
+            Box::new(move |cc| Ok(Box::new(BladeApp::from_core(cc, core_for_ui)))),
+        );
+
+        // Window was closed with `✕` -> OpenGL surface & HWND are completely destroyed!
+        tray::set_active_egui_ctx(None);
+        tray::set_window_visible(false);
+        tray::set_window_open(false);
     }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        persist_window: false,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "Blade Control",
-        options,
-        Box::new(move |cc| Ok(Box::new(BladeApp::new(cc, start_minimized)))),
-    )
 }

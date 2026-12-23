@@ -1,15 +1,18 @@
 use crate::protocol::{MATRIX_COLS, MATRIX_ROWS};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetDeviceCaps, ReleaseDC,
-    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HALFTONE, HORZRES, SRCCOPY, VERTRES,
+    SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    COLORONCOLOR, DIB_RGB_COLORS, HORZRES, SRCCOPY, VERTRES,
 };
 
 static START_EPOCH: OnceLock<Instant> = OnceLock::new();
+static KEY_EFFECTS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUDIO_METER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AUDIO_WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
 
 fn epoch() -> Instant {
     *START_EPOCH.get_or_init(Instant::now)
@@ -23,11 +26,36 @@ fn now_ms_u64() -> u64 {
     epoch().elapsed().as_millis() as u64 + 1
 }
 
+/// Enables/disables instant engine wakeups on keystrokes (only needed when `Reactive` or `Ripple` is active).
+pub fn set_key_effects_active(active: bool) {
+    KEY_EFFECTS_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// Enables/disables the background WASAPI audio meter worker so it sleeps at 0.00% CPU when not using `AudioMeter`.
+pub fn set_audio_meter_active(active: bool) {
+    let prev = AUDIO_METER_ACTIVE.swap(active, Ordering::Relaxed);
+    if prev != active {
+        let (mtx, cvar) = AUDIO_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+        if let Ok(mut g) = mtx.lock() {
+            *g = active;
+            if active {
+                cvar.notify_all();
+            }
+        }
+        if !active {
+            AUDIO_PEAK_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
+            AUDIO_HOLD_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
 /// Per-key held state and last activity timestamp (in ms since `epoch()`, 0 = never pressed)
 static KEY_HELD: [[AtomicBool; MATRIX_COLS]; MATRIX_ROWS] =
     [const { [const { AtomicBool::new(false) }; MATRIX_COLS] }; MATRIX_ROWS];
 static KEY_LAST_MS: [[AtomicU64; MATRIX_COLS]; MATRIX_ROWS] =
     [const { [const { AtomicU64::new(0) }; MATRIX_COLS] }; MATRIX_ROWS];
+static LAST_ANY_KEY_MS: AtomicU64 = AtomicU64::new(0);
+static HELD_KEY_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 pub struct RippleEvent {
@@ -44,20 +72,39 @@ fn ripples_buf() -> &'static Mutex<Vec<RippleEvent>> {
     RIPPLES.get_or_init(|| Mutex::new(Vec::with_capacity(32)))
 }
 
+/// Fast O(1) check returning `true` while any key is currently held or within `window_ms` of release
+/// (used so `Reactive` and `Ripple` stop streaming 25 FPS USB frames once all keys/waves have faded to black!).
+pub fn has_recent_key_activity(window_ms: u64) -> bool {
+    if HELD_KEY_COUNT.load(Ordering::Relaxed) > 0 {
+        return true;
+    }
+    let last = LAST_ANY_KEY_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        return false;
+    }
+    now_ms_u64().saturating_sub(last) <= window_ms
+}
+
 /// Records a physical keyboard press/release from `WH_KEYBOARD_LL` for `Reactive` and `Ripple` effects.
 pub fn record_key_event(vk: u16, scan_code: u16, flags: u32, is_down: bool) {
+    if !KEY_EFFECTS_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
     let extended = (flags & 0x01) != 0; // LLKHF_EXTENDED
     let Some((row, col)) = map_vk_to_blade_matrix(vk, scan_code, extended) else {
         return;
     };
 
     let ms = now_ms_u64();
+    LAST_ANY_KEY_MS.store(ms, Ordering::Relaxed);
+
     if is_down {
         let was_held = KEY_HELD[row][col].swap(true, Ordering::Relaxed);
         KEY_LAST_MS[row][col].store(ms, Ordering::Relaxed);
 
         // Spawn a new Ripple wave only on initial key-down (ignore key-repeat while held)
         if !was_held {
+            HELD_KEY_COUNT.fetch_add(1, Ordering::Relaxed);
             let (x_units, y_units) = crate::chroma::physical_key_units(row, col);
             let t = now_secs();
             let seq = RIPPLE_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -74,9 +121,22 @@ pub fn record_key_event(vk: u16, scan_code: u16, flags: u32, is_down: bool) {
                     hue_seed,
                 });
             }
+            crate::power_monitor::wake_engine();
         }
     } else {
-        KEY_HELD[row][col].store(false, Ordering::Relaxed);
+        let was_held = KEY_HELD[row][col].swap(false, Ordering::Relaxed);
+        if was_held {
+            loop {
+                let cur = HELD_KEY_COUNT.load(Ordering::Relaxed);
+                if cur == 0
+                    || HELD_KEY_COUNT
+                        .compare_exchange_weak(cur, cur - 1, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    break;
+                }
+            }
+        }
         KEY_LAST_MS[row][col].store(ms, Ordering::Relaxed);
     }
 }
@@ -114,19 +174,19 @@ pub fn active_ripples_snapshot() -> Vec<RippleEvent> {
 fn map_vk_to_blade_matrix(vk: u16, scan_code: u16, extended: bool) -> Option<(usize, usize)> {
     match vk {
         // Row 0: Esc, F1..F12, Del
-        0x1B => Some((0, 1)),  // Esc
-        0x70 => Some((0, 2)),  // F1
-        0x71 => Some((0, 3)),  // F2
-        0x72 => Some((0, 4)),  // F3
-        0x73 => Some((0, 5)),  // F4
-        0x74 => Some((0, 6)),  // F5
-        0x75 => Some((0, 7)),  // F6
-        0x76 => Some((0, 8)),  // F7
-        0x77 => Some((0, 9)),  // F8
-        0x78 => Some((0, 10)), // F9
-        0x79 => Some((0, 11)), // F10
-        0x7A => Some((0, 12)), // F11
-        0x7B => Some((0, 13)), // F12
+        0x1B => Some((0, 1)),         // Esc
+        0x70 => Some((0, 2)),         // F1
+        0x71 => Some((0, 3)),         // F2
+        0x72 => Some((0, 4)),         // F3
+        0x73 => Some((0, 5)),         // F4
+        0x74 => Some((0, 6)),         // F5
+        0x75 => Some((0, 7)),         // F6
+        0x76 => Some((0, 8)),         // F7
+        0x77 => Some((0, 9)),         // F8
+        0x78 => Some((0, 10)),        // F9
+        0x79 => Some((0, 11)),        // F10
+        0x7A => Some((0, 12)),        // F11
+        0x7B => Some((0, 13)),        // F12
         0x2E | 0x2D => Some((0, 14)), // Delete / Insert
 
         // Row 1: `, 1..0, -, =, Backspace
@@ -217,7 +277,7 @@ fn map_vk_to_blade_matrix(vk: u16, scan_code: u16, extended: bool) -> Option<(us
                 Some((5, 5))
             }
         }
-        0x20 => Some((5, 6)),  // Space
+        0x20 => Some((5, 6)),         // Space
         0x25 | 0x24 => Some((5, 12)), // Left / Home
         0x26 | 0x21 => Some((5, 13)), // Up / PgUp
         0x27 | 0x23 => Some((5, 14)), // Right / End
@@ -227,13 +287,81 @@ fn map_vk_to_blade_matrix(vk: u16, scan_code: u16, extended: bool) -> Option<(us
 }
 
 // ============================================================================
-// AMBIENT AWARENESS — Live Screen Color Sampler (GDI StretchBlt + EMA smoothing)
+// AMBIENT AWARENESS — Cached GDI Screen Color Sampler (COLORONCOLOR + persistent DIB)
 // ============================================================================
+
+struct PersistentDib {
+    mem_dc: isize,
+    hbm: isize,
+    old_obj: isize,
+    bits_ptr: usize,
+}
+
+impl PersistentDib {
+    unsafe fn new(screen_dc: *mut core::ffi::c_void, w: i32, h: i32) -> Option<Self> {
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            std::ptr::null_mut(),
+            0,
+        );
+        if hbm.is_null() || bits_ptr.is_null() {
+            DeleteDC(mem_dc);
+            return None;
+        }
+        let old_obj = SelectObject(mem_dc, hbm);
+        // Fast hardware/GDI decimation instead of expensive CPU-heavy HALFTONE filter
+        SetStretchBltMode(mem_dc, COLORONCOLOR as i32);
+        Some(Self {
+            mem_dc: mem_dc as isize,
+            hbm: hbm as isize,
+            old_obj: old_obj as isize,
+            bits_ptr: bits_ptr as usize,
+        })
+    }
+}
+
+impl Drop for PersistentDib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(
+                self.mem_dc as *mut core::ffi::c_void,
+                self.old_obj as *mut core::ffi::c_void,
+            );
+            DeleteObject(self.hbm as *mut core::ffi::c_void);
+            DeleteDC(self.mem_dc as *mut core::ffi::c_void);
+        }
+    }
+}
 
 struct AmbientCache {
     smoothed: [[[f32; 3]; MATRIX_COLS]; MATRIX_ROWS],
     last_capture: Instant,
     initialized: bool,
+    dib: Option<PersistentDib>,
 }
 
 static AMBIENT_CACHE: OnceLock<Mutex<AmbientCache>> = OnceLock::new();
@@ -244,6 +372,7 @@ pub fn sample_ambient_matrix() -> [[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS] {
             smoothed: [[[0.0; 3]; MATRIX_COLS]; MATRIX_ROWS],
             last_capture: Instant::now() - Duration::from_secs(5),
             initialized: false,
+            dib: None,
         })
     });
 
@@ -251,9 +380,9 @@ pub fn sample_ambient_matrix() -> [[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS] {
         return [[[0u8; 3]; MATRIX_COLS]; MATRIX_ROWS];
     };
 
-    if cache.last_capture.elapsed() >= Duration::from_millis(75) {
+    if cache.last_capture.elapsed() >= Duration::from_millis(80) {
         cache.last_capture = Instant::now();
-        if let Some(raw_grid) = capture_screen_16x6() {
+        if let Some(raw_grid) = capture_screen_16x6(&mut cache.dib) {
             let alpha = if cache.initialized { 0.35 } else { 1.0 };
             cache.initialized = true;
             for r in 0..MATRIX_ROWS {
@@ -280,7 +409,9 @@ pub fn sample_ambient_matrix() -> [[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS] {
     out
 }
 
-fn capture_screen_16x6() -> Option<[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> {
+fn capture_screen_16x6(
+    dib_slot: &mut Option<PersistentDib>,
+) -> Option<[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> {
     const W: i32 = 32;
     const H: i32 = 12;
 
@@ -296,89 +427,60 @@ fn capture_screen_16x6() -> Option<[[[u8; 3]; MATRIX_COLS]; MATRIX_ROWS]> {
             return None;
         }
 
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_null() {
+        if dib_slot.is_none() {
+            *dib_slot = PersistentDib::new(screen_dc, W, H);
+        }
+        let Some(ref dib) = dib_slot else {
             ReleaseDC(std::ptr::null_mut(), screen_dc);
             return None;
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: W,
-                biHeight: -H, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            },
-            bmiColors: [std::mem::zeroed()],
         };
 
-        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-        let hbm = CreateDIBSection(
-            mem_dc,
-            &bmi,
-            DIB_RGB_COLORS,
-            &mut bits_ptr,
-            std::ptr::null_mut(),
+        let ok = StretchBlt(
+            dib.mem_dc as *mut core::ffi::c_void,
             0,
+            0,
+            W,
+            H,
+            screen_dc,
+            0,
+            0,
+            sw,
+            sh,
+            SRCCOPY,
         );
-        if hbm.is_null() || bits_ptr.is_null() {
-            DeleteDC(mem_dc);
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+        if ok == 0 {
+            *dib_slot = None;
             return None;
         }
 
-        let old_obj = SelectObject(mem_dc, hbm);
-        SetStretchBltMode(mem_dc, HALFTONE as i32);
-        SetBrushOrgEx(mem_dc, 0, 0, std::ptr::null_mut());
-
-        let ok = StretchBlt(mem_dc, 0, 0, W, H, screen_dc, 0, 0, sw, sh, SRCCOPY);
         let mut grid = [[[0u8; 3]; MATRIX_COLS]; MATRIX_ROWS];
-
-        if ok != 0 {
-            let pixels = std::slice::from_raw_parts(bits_ptr as *const u8, (W * H * 4) as usize);
-            for r in 0..MATRIX_ROWS {
-                for c in 0..MATRIX_COLS {
-                    let (nx, ny) = crate::chroma::physical_key_norm(r, c);
-                    let px = ((nx * ((W - 1) as f32)).round() as usize).min((W - 1) as usize);
-                    let py = ((ny * ((H - 1) as f32)).round() as usize).min((H - 1) as usize);
-                    // Average 2x2 neighborhood for clean anti-aliased zone color
-                    let mut sr = 0u32;
-                    let mut sg = 0u32;
-                    let mut sb = 0u32;
-                    let mut cnt = 0u32;
-                    for dy in 0..=1 {
-                        for dx in 0..=1 {
-                            let xx = (px + dx).min((W - 1) as usize);
-                            let yy = (py + dy).min((H - 1) as usize);
-                            let idx = (yy * (W as usize) + xx) * 4;
-                            sb += pixels[idx] as u32;
-                            sg += pixels[idx + 1] as u32;
-                            sr += pixels[idx + 2] as u32;
-                            cnt += 1;
-                        }
+        let pixels = std::slice::from_raw_parts(dib.bits_ptr as *const u8, (W * H * 4) as usize);
+        for r in 0..MATRIX_ROWS {
+            for c in 0..MATRIX_COLS {
+                let (nx, ny) = crate::chroma::physical_key_norm(r, c);
+                let px = ((nx * ((W - 1) as f32)).round() as usize).min((W - 1) as usize);
+                let py = ((ny * ((H - 1) as f32)).round() as usize).min((H - 1) as usize);
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut cnt = 0u32;
+                for dy in 0..=1 {
+                    for dx in 0..=1 {
+                        let xx = (px + dx).min((W - 1) as usize);
+                        let yy = (py + dy).min((H - 1) as usize);
+                        let idx = (yy * (W as usize) + xx) * 4;
+                        sb += pixels[idx] as u32;
+                        sg += pixels[idx + 1] as u32;
+                        sr += pixels[idx + 2] as u32;
+                        cnt += 1;
                     }
-                    grid[r][c] = [(sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8];
                 }
+                grid[r][c] = [(sr / cnt) as u8, (sg / cnt) as u8, (sb / cnt) as u8];
             }
         }
-
-        SelectObject(mem_dc, old_obj);
-        DeleteObject(hbm);
-        DeleteDC(mem_dc);
-        ReleaseDC(std::ptr::null_mut(), screen_dc);
-
-        if ok != 0 {
-            Some(grid)
-        } else {
-            None
-        }
+        Some(grid)
     }
 }
 
@@ -388,7 +490,6 @@ fn boost_vividness([r, g, b]: [u8; 3]) -> [u8; 3] {
     let gf = g as f32 / 255.0;
     let bf = b as f32 / 255.0;
     let max = rf.max(gf).max(bf);
-    let min = rf.min(gf).min(bf);
     if max <= 0.02 {
         return [0, 0, 0];
     }
@@ -397,9 +498,7 @@ fn boost_vividness([r, g, b]: [u8; 3]) -> [u8; 3] {
     let nr = (avg + (rf - avg) * sat_boost).clamp(0.0, 1.0);
     let ng = (avg + (gf - avg) * sat_boost).clamp(0.0, 1.0);
     let nb = (avg + (bf - avg) * sat_boost).clamp(0.0, 1.0);
-    // Slight brightness floor lift for midtones
     let scale = (max.powf(0.82)) / max.max(0.001);
-    let _ = min;
     [
         (nr * scale * 255.0).round().clamp(0.0, 255.0) as u8,
         (ng * scale * 255.0).round().clamp(0.0, 255.0) as u8,
@@ -408,7 +507,7 @@ fn boost_vividness([r, g, b]: [u8; 3]) -> [u8; 3] {
 }
 
 // ============================================================================
-// AUDIO METER — Live Windows WASAPI Default Output Peak Reader (Zero extra crates)
+// AUDIO METER — Live Windows WASAPI Default Output Peak Reader (Parks at 0% CPU when inactive!)
 // ============================================================================
 
 static AUDIO_PEAK_BITS: AtomicU32 = AtomicU32::new(0);
@@ -417,6 +516,7 @@ static AUDIO_THREAD_STARTED: OnceLock<()> = OnceLock::new();
 
 /// Returns `(smoothed_level, peak_hold)` in `[0.0 ..= 1.0]` from Windows default audio output.
 pub fn get_live_audio_levels() -> (f32, f32) {
+    set_audio_meter_active(true);
     AUDIO_THREAD_STARTED.get_or_init(|| {
         std::thread::spawn(|| {
             audio_meter_worker();
@@ -518,6 +618,26 @@ fn audio_meter_worker() {
         let mut reacquire_ticks = 0u32;
 
         loop {
+            // Park thread at 0.00% CPU whenever AudioMeter effect is not active!
+            if !AUDIO_METER_ACTIVE.load(Ordering::Relaxed) {
+                if !meter.is_null() {
+                    ((*(*meter).lp_vtbl).release)(meter);
+                    meter = std::ptr::null_mut();
+                }
+                smoothed = 0.0;
+                peak_hold = 0.0;
+                let (mtx, cvar) = AUDIO_WAKE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+                if let Ok(mut active) = mtx.lock() {
+                    while !*active && !AUDIO_METER_ACTIVE.load(Ordering::Relaxed) {
+                        active = match cvar.wait(active) {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                    }
+                }
+                reacquire_ticks = 100;
+            }
+
             // Re-acquire default endpoint every ~3 seconds in case user switches speakers/headset
             if meter.is_null() || reacquire_ticks >= 100 {
                 reacquire_ticks = 0;
@@ -526,7 +646,6 @@ fn audio_meter_worker() {
                     meter = std::ptr::null_mut();
                 }
                 let mut dev: *mut IMMDevice = std::ptr::null_mut();
-                // eRender = 0, eMultimedia = 1 (or eConsole = 0)
                 if ((*(*enumerator).lp_vtbl).get_default_audio_endpoint)(
                     enumerator,
                     0,
@@ -559,12 +678,11 @@ fn audio_meter_worker() {
                 }
             }
 
-            // Perceptual loudness curve so quiet/medium music still fills the meter nicely
             let boosted = raw_peak.clamp(0.0, 1.0).powf(0.62);
             if boosted > smoothed {
-                smoothed += (boosted - smoothed) * 0.65; // fast attack
+                smoothed += (boosted - smoothed) * 0.65;
             } else {
-                smoothed += (boosted - smoothed) * 0.22; // smooth decay
+                smoothed += (boosted - smoothed) * 0.22;
             }
 
             if smoothed >= peak_hold {
@@ -573,10 +691,15 @@ fn audio_meter_worker() {
                 peak_hold = (peak_hold - 0.018).max(smoothed);
             }
 
+            let was_silent = f32::from_bits(AUDIO_PEAK_BITS.load(Ordering::Relaxed)) <= 0.005
+                && f32::from_bits(AUDIO_HOLD_BITS.load(Ordering::Relaxed)) <= 0.01;
             AUDIO_PEAK_BITS.store(smoothed.to_bits(), Ordering::Relaxed);
             AUDIO_HOLD_BITS.store(peak_hold.to_bits(), Ordering::Relaxed);
+            if was_silent && smoothed > 0.01 {
+                crate::power_monitor::wake_engine();
+            }
 
-            std::thread::sleep(Duration::from_millis(28));
+            std::thread::sleep(Duration::from_millis(32));
         }
     }
 }

@@ -35,7 +35,7 @@ jobs:
       - name: Package portable release archive
         shell: pwsh
         run: |
-          $tag = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "v1.0.0" }
+          $tag = if ("${{ github.ref_name }}" -like "v*") { "${{ github.ref_name }}" } else { "v1.1.0" }
           $stage = "blade-ctl-$tag-windows-x64"
           New-Item -ItemType Directory -Force -Path "dist/$stage" | Out-Null
           Copy-Item "target/release/blade-ctl.exe" "dist/$stage/"
