@@ -181,14 +181,21 @@ pub fn set_multimedia_primary_hook_state(enabled: bool) {
     MULTIMEDIA_PRIMARY_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+pub fn is_fn_held() -> bool {
+    FN_HELD_GLOBAL.load(Ordering::SeqCst)
+}
+
 fn set_fn_held(held: bool) {
-    FN_HELD_GLOBAL.store(held, Ordering::SeqCst);
+    let prev = FN_HELD_GLOBAL.swap(held, Ordering::SeqCst);
     let (mtx, cvar) = fn_signal();
     if let Ok(mut g) = mtx.lock() {
         *g = held;
         if held {
             cvar.notify_all();
         }
+    }
+    if prev != held {
+        crate::power_monitor::wake_engine();
     }
 }
 

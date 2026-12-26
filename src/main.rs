@@ -207,6 +207,8 @@ fn init_core_engine() -> SharedCore {
         let mut last_applied_snap_ver = bg_snap.lock().map(|s| s.version).unwrap_or(0);
         let mut last_hw_watch = Instant::now();
         let mut last_rpm_poll = Instant::now() - Duration::from_secs(5);
+        let mut last_hw_brightness_poll = Instant::now() - Duration::from_secs(5);
+        let mut prev_fn_held = false;
         let mut last_reconnect_try = Instant::now() - Duration::from_secs(5);
         let mut last_touchpad_enabled = osd::is_precision_touchpad_enabled();
         let mut last_on_battery = is_on_battery_power();
@@ -304,16 +306,22 @@ fn init_core_engine() -> SharedCore {
                         }
                         FnAction::HardwareBrightnessChanged(val) => {
                             if !lighting_turned_off_for_display && power_monitor::is_display_on() {
+                                let mut prev_b = val;
                                 if let Ok(mut sc) = bg_cfg.lock() {
+                                    prev_b = sc.0.brightness;
                                     sc.0.brightness = val;
                                     sc.1 = true;
                                     let _ = sc.0.save();
                                 }
                                 if let Ok(mut s) = bg_snap.lock() {
                                     s.brightness = val;
-                                    s.version = s.version.wrapping_add(1);
+                                    // Do NOT send 0x03 0x0A back to the keyboard while Fn is physically held!
+                                    // The Razer firmware already applied `val` itself; only schedule a deferred
+                                    // frame push if waking from 0% into a software/animated effect.
+                                    if prev_b == 0 && val > 0 && is_animated_lighting_effect(s.effect) {
+                                        s.version = s.version.wrapping_add(1);
+                                    }
                                 }
-                                force_hw_recommit = true;
                                 notify_ui = true;
                                 let pct = ((val as f32 / 255.0) * 100.0).round() as u8;
                                 osd::show("Keyboard Backlight", format!("{pct}%"));
@@ -479,11 +487,11 @@ fn init_core_engine() -> SharedCore {
                         }
 
                         let snap_changed = s.version != last_applied_snap_ver;
-                        let need_apply = snap_changed || force_hw_recommit;
+                        let need_apply = (snap_changed || force_hw_recommit) && !fn_keys::is_fn_held();
                         let active_logo = s.active_logo(cur_batt);
 
-                        if s.effect == LightingEffect::Off || s.brightness == 0 {
-                            // Hardware OFF: 0% CPU, 0 USB frames/sec, guaranteed Off even across sleep/reboot/AC-DC!
+                        if s.effect == LightingEffect::Off {
+                            // Explicitly selected `Effect: Off` -> hardware matrix Off (0x03 0x0A [0x00])
                             if need_apply {
                                 if let Ok(mut guard) = bg_device.lock() {
                                     if let Some(dev) = guard.as_mut() {
@@ -507,20 +515,38 @@ fn init_core_engine() -> SharedCore {
                                 }
                             }
                         } else if !is_animated_lighting_effect(s.effect) {
-                            // Hardware Native Static (`0x03 0x0A [0x06, R, G, B]`): 0% CPU, 0 USB frames/sec!
+                            // Hardware Native Static (`0x03 0x0A [0x06, R, G, B]`):
+                            // Always keep Static loaded in EC even when brightness == 0 so hardware Fn+F11
+                            // immediately lights up the keyboard instead of staying stuck in Effect::Off!
                             if need_apply {
                                 if let Ok(mut guard) = bg_device.lock() {
                                     if let Some(dev) = guard.as_mut() {
                                         dev.reset_custom_frame_mode();
-                                        if dev.set_brightness(s.brightness).is_err()
-                                            || dev
-                                                .set_hardware_matrix_effect(
-                                                    LightingEffect::Static,
-                                                    s.rgb_color1,
-                                                    s.rgb_color2,
-                                                    s.effect_speed,
-                                                )
-                                                .is_err()
+                                        if dev
+                                            .set_hardware_matrix_effect(
+                                                LightingEffect::Static,
+                                                s.rgb_color1,
+                                                s.rgb_color2,
+                                                s.effect_speed,
+                                            )
+                                            .is_err()
+                                            || dev.set_brightness(s.brightness).is_err()
+                                            || dev.set_logo_mode(active_logo).is_err()
+                                        {
+                                            hid_io_failed = true;
+                                        } else {
+                                            last_applied_snap_ver = s.version;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if s.brightness == 0 {
+                            // Software / ChromaStudio effect at 0% brightness: set brightness=0 without
+                            // clobbering the matrix with Effect::Off, and pause 25 FPS USB streaming!
+                            if need_apply {
+                                if let Ok(mut guard) = bg_device.lock() {
+                                    if let Some(dev) = guard.as_mut() {
+                                        if dev.set_brightness(0).is_err()
                                             || dev.set_logo_mode(active_logo).is_err()
                                         {
                                             hid_io_failed = true;
@@ -634,23 +660,74 @@ fn init_core_engine() -> SharedCore {
                 // Enable 1ms Windows kernel timer ONLY while actively streaming 25 FPS lighting!
                 set_high_res_timer(&mut high_res_timer_on, actively_streaming);
 
-                // 9) Poll live fan RPM ONLY when the UI window is actually visible & desktop is unlocked!
+                // 9) Poll live fan RPM & hardware keyboard brightness
                 let ui_awake = tray::is_window_visible()
                     && power_monitor::is_display_on()
                     && power_monitor::is_session_unlocked();
+                let fn_held_now = fn_keys::is_fn_held();
+                let fn_just_released = prev_fn_held && !fn_held_now;
+                prev_fn_held = fn_held_now;
 
-                if ui_awake && last_rpm_poll.elapsed() >= Duration::from_millis(2500) {
-                    last_rpm_poll = Instant::now();
+                let should_poll_rpm =
+                    ui_awake && last_rpm_poll.elapsed() >= Duration::from_millis(2500);
+                let should_poll_hw_brightness = !lighting_turned_off_for_display
+                    && power_monitor::is_display_on()
+                    && (fn_just_released
+                        || (fn_held_now
+                            && last_hw_brightness_poll.elapsed() >= Duration::from_millis(120))
+                        || should_poll_rpm);
+
+                if should_poll_rpm || should_poll_hw_brightness {
+                    if should_poll_rpm {
+                        last_rpm_poll = Instant::now();
+                    }
+                    if should_poll_hw_brightness {
+                        last_hw_brightness_poll = Instant::now();
+                    }
+                    let mut synced_hw_b: Option<u8> = None;
                     if let Ok(mut guard) = bg_device.lock() {
                         if let Some(dev) = guard.as_mut() {
-                            let f1 = dev.get_live_fan_rpm(1).ok();
-                            let f2 = dev.get_live_fan_rpm(2).ok();
-                            if let Ok(mut rpms) = bg_rpms.lock() {
-                                if *rpms != (f1, f2) {
-                                    *rpms = (f1, f2);
-                                    notify_ui = true;
+                            if should_poll_rpm {
+                                let f1 = dev.get_live_fan_rpm(1).ok();
+                                let f2 = dev.get_live_fan_rpm(2).ok();
+                                if let Ok(mut rpms) = bg_rpms.lock() {
+                                    if *rpms != (f1, f2) {
+                                        *rpms = (f1, f2);
+                                        notify_ui = true;
+                                    }
                                 }
                             }
+                            if should_poll_hw_brightness {
+                                if let Ok(hw_b) = dev.get_brightness() {
+                                    synced_hw_b = Some(hw_b);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(hw_b) = synced_hw_b {
+                        let mut changed_from: Option<u8> = None;
+                        if let Ok(mut sc) = bg_cfg.lock() {
+                            if sc.0.brightness != hw_b {
+                                changed_from = Some(sc.0.brightness);
+                                sc.0.brightness = hw_b;
+                                sc.1 = true;
+                                let _ = sc.0.save();
+                            }
+                        }
+                        if let Some(prev_b) = changed_from {
+                            if let Ok(mut s) = bg_snap.lock() {
+                                s.brightness = hw_b;
+                                if prev_b == 0
+                                    && hw_b > 0
+                                    && is_animated_lighting_effect(s.effect)
+                                {
+                                    s.version = s.version.wrapping_add(1);
+                                }
+                            }
+                            notify_ui = true;
+                            let pct = ((hw_b as f32 / 255.0) * 100.0).round() as u8;
+                            osd::show("Keyboard Backlight", format!("{pct}%"));
                         }
                     }
                 }
@@ -659,9 +736,12 @@ fn init_core_engine() -> SharedCore {
                     tray::request_ui_repaint_if_visible();
                 }
 
-                // 10) Adaptive Condvar wait: 40ms (25 FPS) ONLY during active animation; deep 5s sleep in tray!
+                // 10) Adaptive Condvar wait: 40ms (25 FPS) ONLY during active animation;
+                // 120ms ONLY while Fn is physically held down; deep 5s sleep in tray!
                 let mut wait_dur = if actively_streaming {
                     Duration::from_millis(40).saturating_sub(tick_start.elapsed())
+                } else if fn_held_now {
+                    Duration::from_millis(120)
                 } else if !power_monitor::is_display_on() {
                     Duration::from_secs(10)
                 } else if ui_awake {
@@ -955,12 +1035,15 @@ impl BladeApp {
                 .ok_or_else(|| "Device not connected".to_string())?;
 
             dev.reset_custom_frame_mode();
-            if effect == LightingEffect::Off || brightness == 0 {
+            if effect == LightingEffect::Off {
                 dev.set_brightness(0)?;
                 dev.set_hardware_matrix_effect(LightingEffect::Off, c1, c2, spd)?;
             } else if effect == LightingEffect::Static {
-                dev.set_brightness(brightness)?;
+                // Keep hardware Static loaded even at brightness == 0 so Fn + F11 works natively!
                 dev.set_hardware_matrix_effect(LightingEffect::Static, c1, c2, spd)?;
+                dev.set_brightness(brightness)?;
+            } else if brightness == 0 {
+                dev.set_brightness(0)?;
             } else if effect == LightingEffect::ChromaStudio {
                 let studio_matrix =
                     self.config.chroma_profiles[profile_idx].render_matrix(elapsed);
